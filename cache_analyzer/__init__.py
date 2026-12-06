@@ -20,7 +20,7 @@ YouTube : https://youtube.com/@githubhacker?si=RhxMBWbdJx_VYDM3
 
 __title__ = "Cache-Control Analyzer"
 __slug__ = "cache-control-analyzer"
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 __author__ = "Mr Dinesh Pathro"
 __support_url__ = "https://buymeacoffee.com/mrdineshpathro"
 __youtube_url__ = "https://youtube.com/@githubhacker?si=RhxMBWbdJx_VYDM3"

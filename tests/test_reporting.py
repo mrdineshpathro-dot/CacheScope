@@ -1,6 +1,8 @@
 """Tests for cache_analyzer.reporter: JSON/CSV/HTML/Markdown report generation."""
 import json
 
+import pytest
+
 from cache_analyzer.analyzer import analyze_response
 from cache_analyzer.models import HttpResponse, Report
 from cache_analyzer.reporter import render_csv, render_html, render_json, render_markdown, render_report
@@ -59,14 +61,19 @@ class TestHtmlReport:
 
     def test_render_html_escapes_content(self):
         resp = HttpResponse(
-            url="https://example.com/<script>",
+            url="https://example.com/<script>alert(1)</script>",
             status_code=200,
-            headers={"Cache-Control": "public"},
+            headers={"Cache-Control": "public", "X-Evil": "<img src=x onerror=alert(1)>"},
         )
         result = analyze_response(resp)
         report = Report(results=[result])
         output = render_html(report)
-        assert "<script>" not in output
+        # User-controlled content must never appear as live markup. The report
+        # ships one static, content-free <script> block for filtering.
+        assert "<script>alert(1)</script>" not in output
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in output
+        assert "<img src=x onerror=alert(1)>" not in output
+        assert output.count("<script>") == 1
 
 
 class TestMarkdownReport:
@@ -85,8 +92,5 @@ class TestMarkdownReport:
 class TestRenderReportDispatch:
     def test_unsupported_format_raises(self):
         report = _sample_report()
-        try:
+        with pytest.raises(ValueError):
             render_report(report, "yaml")
-            assert False, "expected ValueError"
-        except ValueError:
-            pass

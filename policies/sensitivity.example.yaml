@@ -1,0 +1,22 @@
+# Custom sensitivity profile: merged with the built-in heuristics.
+# `paths` entries are regexes (string) or {pattern, reason} mappings.
+paths:
+  - pattern: "/v2/customers/.*"
+    reason: "Customer records"
+  - pattern: "/internal/.*"
+    reason: "Internal tooling"
+
+# Extra body keywords that suggest sensitive content.
+keywords:
+  - "customer_id"
+  - "account_number"
+
+# Response headers that indicate an identity-scoped response.
+identity_headers:
+  - "X-Tenant-Id"
+  - "X-Account-Id"
+
+# Path prefixes that are known to be public (never treated as sensitive).
+public_prefixes:
+  - "/static/"
+  - "/assets/"

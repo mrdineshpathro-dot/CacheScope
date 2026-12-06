@@ -8,10 +8,19 @@ This module performs no network I/O.
 from __future__ import annotations
 
 import json
-import re
-from typing import Dict, List, Optional
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple
 
-from cache_analyzer.models import CachePolicy, HttpResponse, RedirectHop
+from cache_analyzer.models import (
+    CacheEvidence,
+    CachePolicy,
+    CacheStatusEntry,
+    Freshness,
+    HttpRequest,
+    HttpResponse,
+    RedirectHop,
+)
+from cache_analyzer.utils.dates import now_utc, parse_http_date
 from cache_analyzer.utils.http import (
     guess_content_length,
     guess_content_type,
@@ -30,6 +39,12 @@ _PARAMETERIZED_DIRECTIVES = {
     "stale-if-error",
 }
 
+# RFC 9111 §3: status codes that are heuristically cacheable.
+HEURISTICALLY_CACHEABLE_STATUS = {200, 203, 204, 206, 300, 301, 308, 404, 405, 410, 414, 501}
+
+# RFC 9111 §4.2.2: caches should not use a heuristic lifetime above 24 hours.
+HEURISTIC_MAX_SECONDS = 86400
+
 
 def parse_cache_control(value: Optional[str]) -> Dict[str, Optional[str]]:
     """Parse a Cache-Control header value into a dict of directives.
@@ -42,14 +57,17 @@ def parse_cache_control(value: Optional[str]) -> Dict[str, Optional[str]]:
       * irregular whitespace / casing
       * malformed / trailing commas
     """
+    return parse_cache_control_detailed(value)[0]
+
+
+def parse_cache_control_detailed(value: Optional[str]) -> Tuple[Dict[str, Optional[str]], List[str]]:
+    """Like :func:`parse_cache_control` but also reports duplicated directive names."""
     directives: Dict[str, Optional[str]] = {}
+    duplicates: List[str] = []
     if not value:
-        return directives
+        return directives, duplicates
 
-    # Split on commas that are not inside double quotes.
-    tokens = _split_respecting_quotes(value, ",")
-
-    for raw_token in tokens:
+    for raw_token in _split_respecting_quotes(value, ","):
         token = raw_token.strip()
         if not token:
             continue
@@ -61,14 +79,17 @@ def parse_cache_control(value: Optional[str]) -> Dict[str, Optional[str]]:
                 param = param[1:-1]
             if not name:
                 continue
-            directives[name] = param
+            parsed: Optional[str] = param
         else:
             name = token.lower()
             if not name:
                 continue
-            directives[name] = None
+            parsed = None
+        if name in directives and name not in duplicates:
+            duplicates.append(name)
+        directives[name] = parsed
 
-    return directives
+    return directives, duplicates
 
 
 def _split_respecting_quotes(value: str, delimiter: str) -> List[str]:
@@ -97,32 +118,268 @@ def _safe_int(value: Optional[str]) -> Optional[int]:
         return None
 
 
-def build_cache_policy(headers: Dict[str, str]) -> CachePolicy:
+def _unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1]
+    return value
+
+
+def parse_cache_status(value: Optional[str]) -> List[CacheStatusEntry]:
+    """Parse an RFC 9211 ``Cache-Status`` (or ``Proxy-Status``) field value.
+
+    Example::
+
+        Cache-Status: "Cloudflare"; hit; ttl=300, "Edge"; fwd=uri-miss
+    """
+    entries: List[CacheStatusEntry] = []
+    if not value:
+        return entries
+    for raw_entry in _split_respecting_quotes(value, ","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        parts = [p.strip() for p in _split_respecting_quotes(entry, ";") if p.strip()]
+        if not parts:
+            continue
+        name = _unquote(parts[0])
+        params: Dict[str, str] = {}
+        for part in parts[1:]:
+            if "=" in part:
+                key, _, val = part.partition("=")
+                params[key.strip().lower()] = _unquote(val)
+            else:
+                params[part.strip().lower()] = ""
+        entries.append(CacheStatusEntry(cache_name=name, params=params))
+    return entries
+
+
+def _ci_get(headers: Dict[str, str], name: str) -> Optional[str]:
+    lowered = name.lower()
+    for key, value in headers.items():
+        if key.lower() == lowered:
+            return value
+    return None
+
+
+def detect_cache_evidence(
+    headers: Dict[str, str],
+    cache_status: List[CacheStatusEntry],
+) -> CacheEvidence:
+    """Classify who served the response from observable headers."""
+    evidence = CacheEvidence()
+    state = "unknown"
+    sources: List[str] = []
+
+    def promote(new_state: str, source: str) -> None:
+        nonlocal state
+        priority = {"unknown": 0, "miss": 1, "hit": 2, "stale": 3}
+        if priority.get(new_state, 0) > priority.get(state, 0):
+            state = new_state
+        if source not in sources:
+            sources.append(source)
+
+    for entry in cache_status:
+        evidence.shared = True
+        if entry.hit:
+            promote("hit", "Cache-Status")
+        if entry.stale:
+            promote("stale", "Cache-Status")
+        if entry.miss:
+            promote("miss", "Cache-Status")
+        if entry.ttl is not None and evidence.ttl is None:
+            evidence.ttl = entry.ttl
+        evidence.details.append(f"Cache-Status: {entry.describe()}")
+
+    x_cache = _ci_get(headers, "X-Cache")
+    if x_cache:
+        upper = x_cache.upper()
+        evidence.shared = True
+        if "HIT" in upper:
+            promote("hit", "X-Cache")
+        elif "STALE" in upper or "EXPIRED" in upper:
+            promote("stale", "X-Cache")
+        elif "MISS" in upper:
+            promote("miss", "X-Cache")
+        evidence.details.append(f"X-Cache: {x_cache}")
+
+    cf_status = _ci_get(headers, "CF-Cache-Status")
+    if cf_status:
+        upper = cf_status.strip().upper()
+        evidence.shared = True
+        mapping = {
+            "HIT": "hit",
+            "STALE": "stale",
+            "EXPIRED": "stale",
+            "REVALIDATED": "hit",
+            "MISS": "miss",
+            "DYNAMIC": "miss",
+            "BYPASS": "miss",
+        }
+        if upper in mapping:
+            promote(mapping[upper], "CF-Cache-Status")
+        evidence.details.append(f"CF-Cache-Status: {cf_status}")
+
+    for name in ("X-Cache-Status", "X-Proxy-Cache", "X-Fastly-Cache", "X-Cache-Result"):
+        value = _ci_get(headers, name)
+        if not value:
+            continue
+        upper = value.upper()
+        evidence.shared = True
+        if "HIT" in upper:
+            promote("hit", name)
+        elif "STALE" in upper or "EXPIRED" in upper:
+            promote("stale", name)
+        elif "MISS" in upper:
+            promote("miss", name)
+        evidence.details.append(f"{name}: {value}")
+
+    hits = _safe_int(_ci_get(headers, "X-Cache-Hits"))
+    if hits is not None:
+        evidence.shared = True
+        if hits > 0:
+            promote("hit", "X-Cache-Hits")
+        evidence.details.append(f"X-Cache-Hits: {hits}")
+
+    age = _safe_int(_ci_get(headers, "Age"))
+    if age is not None:
+        evidence.age = age
+        if age > 0:
+            evidence.shared = True
+            promote("hit", "Age")
+            evidence.details.append(f"Age: {age} (response was served from a cache)")
+
+    via = _ci_get(headers, "Via")
+    if via:
+        evidence.shared = True
+        evidence.details.append(f"Via: {via}")
+
+    for name in ("X-Served-By", "X-Varnish", "X-Amz-Cf-Pop", "X-Amz-Cf-Id", "X-Azure-Ref", "CF-RAY", "X-Akamai-Transformed"):
+        if _ci_get(headers, name):
+            evidence.shared = True
+            sources.append(name)
+
+    evidence.state = state
+    evidence.sources = sources
+    return evidence
+
+
+def compute_freshness(
+    headers: Dict[str, str],
+    directives: Dict[str, Optional[str]],
+    status_code: int,
+    now: Optional[datetime] = None,
+) -> Freshness:
+    """Compute the freshness lifetime and remaining freshness (RFC 9111 §4.2)."""
+    now = now or now_utc()
+    freshness = Freshness()
+    age = _safe_int(_ci_get(headers, "Age"))
+    freshness.age = age
+
+    date_dt = parse_http_date(_ci_get(headers, "Date"))
+    expires_dt = parse_http_date(_ci_get(headers, "Expires"))
+    last_modified_dt = parse_http_date(_ci_get(headers, "Last-Modified"))
+
+    if "no-store" in directives:
+        freshness.source = "none"
+        freshness.lifetime = 0
+        freshness.remaining = 0
+        freshness.is_fresh = False
+        freshness.notes.append("no-store: the response must not be stored by any cache.")
+        return freshness
+
+    max_age = _safe_int(directives.get("max-age"))
+    s_maxage = _safe_int(directives.get("s-maxage"))
+
+    if max_age is not None and max_age >= 0:
+        freshness.lifetime = max_age
+        freshness.source = "max-age"
+    elif s_maxage is not None and s_maxage >= 0:
+        freshness.lifetime = s_maxage
+        freshness.source = "s-maxage"
+    elif expires_dt is not None:
+        base = date_dt or now
+        lifetime = int((expires_dt - base).total_seconds())
+        freshness.lifetime = max(lifetime, 0)
+        freshness.source = "expires"
+        if date_dt is None:
+            freshness.notes.append("No Date header: Expires was compared with the local clock.")
+    elif (
+        last_modified_dt is not None
+        and status_code in HEURISTICALLY_CACHEABLE_STATUS
+        and "no-cache" not in directives
+    ):
+        base = date_dt or now
+        since_modified = max((base - last_modified_dt).total_seconds(), 0)
+        lifetime = int(min(since_modified * 0.1, HEURISTIC_MAX_SECONDS))
+        freshness.lifetime = lifetime
+        freshness.source = "heuristic"
+        freshness.heuristic = True
+        freshness.notes.append(
+            "No explicit lifetime: caches may apply heuristic freshness "
+            "(RFC 9111 §4.2.2 suggests 10% of the time since Last-Modified, capped at 24h)."
+        )
+    else:
+        freshness.source = "none"
+        freshness.lifetime = None
+        freshness.notes.append("No freshness information: caches must revalidate or treat the response as stale.")
+
+    if freshness.lifetime is not None:
+        if age is None and date_dt is not None:
+            apparent_age = max(int((now - date_dt).total_seconds()), 0)
+            freshness.age = apparent_age
+        if freshness.age is not None:
+            freshness.remaining = freshness.lifetime - freshness.age
+            freshness.is_fresh = freshness.remaining > 0
+        else:
+            freshness.remaining = freshness.lifetime
+            freshness.is_fresh = freshness.lifetime > 0
+
+    if "no-cache" in directives:
+        freshness.notes.append("no-cache: stored responses must be revalidated before reuse.")
+    if "must-revalidate" in directives or "proxy-revalidate" in directives:
+        freshness.notes.append("must-revalidate/proxy-revalidate: stale responses may not be served.")
+    return freshness
+
+
+def build_cache_policy(
+    headers: Dict[str, str],
+    now: Optional[datetime] = None,
+    status_code: Optional[int] = None,
+) -> CachePolicy:
     """Build a CachePolicy from a case-insensitive headers mapping."""
+    raw_cc = _ci_get(headers, "Cache-Control")
+    directives, duplicates = parse_cache_control_detailed(raw_cc)
+    cache_status = parse_cache_status(_ci_get(headers, "Cache-Status"))
+    if status_code is None:
+        status_code = _safe_int(_ci_get(headers, ":status")) or 200
 
-    def get(name: str) -> Optional[str]:
-        name_lower = name.lower()
-        for key, val in headers.items():
-            if key.lower() == name_lower:
-                return val
-        return None
-
-    raw_cc = get("Cache-Control")
-    directives = parse_cache_control(raw_cc)
-
-    return CachePolicy(
+    policy = CachePolicy(
         raw_cache_control=raw_cc,
         directives=directives,
-        pragma=get("Pragma"),
-        expires=get("Expires"),
-        age=_safe_int(get("Age")),
-        etag=get("ETag"),
-        vary=get("Vary"),
-        last_modified=get("Last-Modified"),
-        surrogate_control=get("Surrogate-Control"),
-        cdn_cache_control=get("CDN-Cache-Control"),
-        cloudflare_cdn_cache_control=get("Cloudflare-CDN-Cache-Control"),
+        duplicate_directives=duplicates,
+        pragma=_ci_get(headers, "Pragma"),
+        expires=_ci_get(headers, "Expires"),
+        date=_ci_get(headers, "Date"),
+        age=_safe_int(_ci_get(headers, "Age")),
+        etag=_ci_get(headers, "ETag"),
+        vary=_ci_get(headers, "Vary"),
+        last_modified=_ci_get(headers, "Last-Modified"),
+        surrogate_control=_ci_get(headers, "Surrogate-Control"),
+        cdn_cache_control=_ci_get(headers, "CDN-Cache-Control"),
+        cloudflare_cdn_cache_control=_ci_get(headers, "Cloudflare-CDN-Cache-Control"),
+        targeted_cache_control=_ci_get(headers, "Targeted-Cache-Control"),
+        surrogate_key=_ci_get(headers, "Surrogate-Key") or _ci_get(headers, "X-Surrogate-Key"),
+        x_cache_key=_ci_get(headers, "X-Cache-Key"),
+        cf_edge_cache=_ci_get(headers, "CF-Edge-Cache"),
+        x_accel_expires=_ci_get(headers, "X-Accel-Expires"),
+        x_proxy_cache=_ci_get(headers, "X-Proxy-Cache"),
+        cache_status=cache_status,
+        proxy_status=_ci_get(headers, "Proxy-Status"),
     )
+    policy.evidence = detect_cache_evidence(headers, cache_status)
+    policy.freshness = compute_freshness(headers, directives, status_code, now=now)
+    return policy
 
 
 def response_from_headers_dict(
@@ -131,6 +388,7 @@ def response_from_headers_dict(
     status_code: int = 200,
     body: Optional[str] = None,
     source: str = "headers_file",
+    request: Optional[HttpRequest] = None,
 ) -> HttpResponse:
     cookies = parse_all_cookies(headers)
     return HttpResponse(
@@ -144,7 +402,37 @@ def response_from_headers_dict(
         server=headers.get("Server") or headers.get("server"),
         cookies=cookies,
         source=source,
+        request=request,
     )
+
+
+def parse_response_text(
+    raw_text: str,
+    url: str = "local://pasted-response",
+    source: str = "raw_response",
+    request: Optional[HttpRequest] = None,
+) -> HttpResponse:
+    """Parse a raw HTTP response (status line + headers + optional body) from text."""
+    header_lines, body = split_header_body(raw_text)
+
+    status_code = 200
+    http_version = None
+    reason = None
+
+    if header_lines and header_lines[0].strip().upper().startswith("HTTP/"):
+        http_version, parsed_status, reason = parse_status_line(header_lines[0])
+        if parsed_status:
+            status_code = parsed_status
+        header_lines = header_lines[1:]
+
+    headers = parse_raw_headers(header_lines)
+    response = response_from_headers_dict(
+        url, headers, status_code=status_code, body=body, source=source, request=request
+    )
+    response.http_version = http_version
+    response.reason = reason
+    response.raw_header_lines = header_lines
+    return response
 
 
 def parse_headers_file(path: str, url: str = "local://headers-file") -> HttpResponse:
@@ -153,10 +441,10 @@ def parse_headers_file(path: str, url: str = "local://headers-file") -> HttpResp
     An optional leading HTTP status line is also supported.
     """
     validate_file_path(path)
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    with open(path, encoding="utf-8", errors="replace") as fh:
         content = fh.read()
 
-    lines = [l for l in content.replace("\r\n", "\n").split("\n")]
+    lines = content.replace("\r\n", "\n").split("\n")
     status_code = 200
     http_version = None
     reason = None
@@ -178,26 +466,9 @@ def parse_headers_file(path: str, url: str = "local://headers-file") -> HttpResp
 def parse_raw_response_file(path: str, url: str = "local://raw-response") -> HttpResponse:
     """Parse a raw HTTP response (status line + headers + optional body)."""
     validate_file_path(path)
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    with open(path, encoding="utf-8", errors="replace") as fh:
         content = fh.read()
-
-    header_lines, body = split_header_body(content)
-
-    status_code = 200
-    http_version = None
-    reason = None
-
-    if header_lines and header_lines[0].strip().upper().startswith("HTTP/"):
-        http_version, parsed_status, reason = parse_status_line(header_lines[0])
-        if parsed_status:
-            status_code = parsed_status
-        header_lines = header_lines[1:]
-
-    headers = parse_raw_headers(header_lines)
-    response = response_from_headers_dict(url, headers, status_code=status_code, body=body, source="raw_response")
-    response.http_version = http_version
-    response.reason = reason
-    response.raw_header_lines = header_lines
+    response = parse_response_text(content, url=url, source="raw_response")
     return response
 
 
@@ -211,11 +482,12 @@ def parse_json_response_file(path: str) -> HttpResponse:
           "status_code": 200,
           "headers": {"Cache-Control": "public, max-age=600", ...},
           "body": "...optional...",
-          "redirect_chain": [{"url": "...", "status_code": 301}, ...]
+          "redirect_chain": [{"url": "...", "status_code": 301}],
+          "request": {"method": "GET", "headers": {"Authorization": "Bearer ..."}}
         }
     """
     validate_file_path(path)
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    with open(path, encoding="utf-8", errors="replace") as fh:
         try:
             data = json.load(fh)
         except json.JSONDecodeError as exc:
@@ -234,12 +506,28 @@ def parse_json_response_file(path: str) -> HttpResponse:
     body = data.get("body")
     redirect_chain_raw = data.get("redirect_chain") or []
     redirect_chain = [
-        RedirectHop(url=str(hop.get("url", "")), status_code=int(hop.get("status_code", 0)))
+        RedirectHop(
+            url=str(hop.get("url", "")),
+            status_code=int(hop.get("status_code", 0)),
+            headers={str(k): str(v) for k, v in (hop.get("headers") or {}).items()},
+        )
         for hop in redirect_chain_raw
         if isinstance(hop, dict)
     ]
 
-    response = response_from_headers_dict(url, headers, status_code=status_code, body=body, source="json")
+    request = None
+    request_raw = data.get("request")
+    if isinstance(request_raw, dict):
+        request = HttpRequest(
+            method=str(request_raw.get("method", "GET")).upper(),
+            url=str(request_raw.get("url", url)),
+            headers={str(k): str(v) for k, v in (request_raw.get("headers") or {}).items()},
+            cookies={str(k): str(v) for k, v in (request_raw.get("cookies") or {}).items()},
+        )
+
+    response = response_from_headers_dict(
+        url, headers, status_code=status_code, body=body, source="json", request=request
+    )
     response.final_url = data.get("final_url", url)
     response.http_version = data.get("http_version")
     response.reason = data.get("reason")

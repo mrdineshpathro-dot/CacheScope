@@ -1,0 +1,37 @@
+# OWASP ASVS-aligned caching policy (mapping only, not a certification).
+# Focus: V14 (Configuration) / V3 (Session management) caching expectations.
+name: owasp-asvs
+description: Baseline caching policy aligned with OWASP ASVS and WSTG-ATHN-06.
+rules:
+  - id: POL-ASVS-001
+    name: Authenticated pages must not be stored by shared caches
+    paths: ["/account/**", "/profile/**", "/settings/**", "/dashboard/**", "/billing/**"]
+    require_any: ["no-store", "private"]
+    forbid: ["public"]
+    severity: HIGH
+    message: Authenticated pages can contain personal data; shared caches must not store them.
+    recommendation: "Return Cache-Control: private, no-store (or no-store) on authenticated pages."
+
+  - id: POL-ASVS-002
+    name: API responses must not be stored
+    paths: ["/api/**", "/graphql", "/graphql/**"]
+    require: ["no-store"]
+    severity: HIGH
+    message: API responses frequently carry user-specific data and tokens.
+    recommendation: "Return Cache-Control: no-store on API responses."
+
+  - id: POL-ASVS-003
+    name: Session-bearing responses must revalidate
+    paths: ["/**"]
+    forbid: ["public"]
+    require_any: ["no-cache", "must-revalidate", "no-store"]
+    max_age: 300
+    severity: MEDIUM
+    message: Responses that may set session cookies should revalidate and stay short-lived.
+
+  - id: POL-ASVS-004
+    name: Static assets should be immutable
+    paths: ["/static/**", "/assets/**", "/_next/static/**", "/build/**"]
+    require: ["public", "immutable"]
+    severity: LOW
+    message: Fingerprinted static assets should be cached aggressively and marked immutable.

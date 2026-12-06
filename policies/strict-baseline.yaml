@@ -1,0 +1,26 @@
+# Strict baseline: nothing is shared-cacheable unless explicitly allow-listed.
+name: strict-baseline
+description: Deny-by-default shared caching with explicit exceptions.
+rules:
+  - id: POL-STRICT-001
+    name: Deny-by-default shared caching
+    paths: ["/**"]
+    forbid: ["public"]
+    require_any: ["no-store", "private", "no-cache"]
+    severity: HIGH
+    message: Only explicitly allow-listed routes may be stored by shared caches.
+
+  - id: POL-STRICT-002
+    name: Allow-listed static assets
+    paths: ["/static/**", "/assets/**", "/cdn/**"]
+    require: ["public"]
+    max_age: 31536000
+    severity: LOW
+
+  - id: POL-STRICT-003
+    name: HTML must revalidate
+    paths: ["/**"]
+    methods: ["GET"]
+    require_any: ["no-cache", "must-revalidate", "no-store"]
+    max_age: 0
+    severity: MEDIUM

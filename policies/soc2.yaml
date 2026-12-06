@@ -1,0 +1,26 @@
+# SOC 2-oriented caching policy (mapping only, not a certification).
+# Focus: change management and data-protection controls around caching.
+name: soc2
+description: Caching must be explicit, reviewed and bounded.
+rules:
+  - id: POL-SOC2-001
+    name: Every response must declare an explicit caching policy
+    paths: ["/**"]
+    require_any: ["no-store", "private", "public", "no-cache", "max-age"]
+    severity: MEDIUM
+    message: An explicit Cache-Control policy is required so caching behaviour can be reviewed and audited.
+    recommendation: "Set Cache-Control explicitly on every response."
+
+  - id: POL-SOC2-002
+    name: Administrative endpoints are private
+    paths: ["/admin/**", "/internal/**", "/manage/**", "/debug/**"]
+    require_any: ["no-store", "private"]
+    forbid: ["public"]
+    severity: HIGH
+
+  - id: POL-SOC2-003
+    name: Bounded shared-cache lifetime
+    paths: ["/**"]
+    max_s_maxage: 86400
+    severity: LOW
+    message: Shared-cache lifetimes should be bounded and reviewed.

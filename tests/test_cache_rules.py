@@ -1,8 +1,6 @@
 """Tests for the rule engine (cache_analyzer.rules.*)."""
 from cache_analyzer.analyzer import analyze_response
 from cache_analyzer.models import CookieInfo, HttpResponse
-from cache_analyzer.parser import build_cache_policy
-from cache_analyzer.scoring import assess_sensitivity
 
 
 def _response(url="https://example.com/account", headers=None, status_code=200, cookies=None, body=None):

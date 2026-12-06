@@ -1,0 +1,13 @@
+# Waivers / suppressions. Expired entries are ignored and reported by `audit`.
+# `rule` and `target` accept globs (* and **).
+suppressions:
+  - rule: "CCA-070"
+    target: "https://example.com/legacy/**"
+    owner: "platform-team"
+    reason: "Legacy endpoint behind a private CDN; tracked in JIRA-1234"
+    expires: "2027-01-01"
+
+  - rule: "CCA-1*"
+    target: "/health"
+    owner: "sre"
+    reason: "Health endpoint returns no user data"
