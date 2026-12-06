@@ -1,0 +1,35 @@
+# Pre-commit hooks for Cache-Control Analyzer.
+# Install:  pip install pre-commit && pre-commit install
+#
+# The offline hook analyzes captured responses (never the network), so it is
+# safe to run on every commit. Add your own captured responses under
+# `captures/` (raw HTTP responses or recorded JSON fixtures).
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.6.9
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+
+  - repo: local
+    hooks:
+      - id: cca-selftest
+        name: Cache-Control Analyzer self-test
+        entry: python -m cache_analyzer.cli selftest
+        language: system
+        pass_filenames: false
+
+      - id: cca-policy
+        name: Validate policy packs
+        entry: bash -c 'for f in policies/*.yaml; do case "$f" in *example*) continue;; esac; python -m cache_analyzer.cli policy validate "$f" >/dev/null || exit 1; done'
+        language: system
+        pass_filenames: false
+        files: ^policies/
+
+      - id: cca-captures
+        name: Analyze captured responses (offline)
+        entry: bash -c 'test -d captures || exit 0; python -m cache_analyzer.cli analyze --responses-dir captures --policy policies/strict-baseline.yaml -f text --fail-on none'
+        language: system
+        pass_filenames: false
+        files: ^captures/

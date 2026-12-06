@@ -1,0 +1,43 @@
+# GitLab CI template for Cache-Control Analyzer.
+#
+# Stages:
+#   selftest  -- prove the engine works
+#   scan      -- analyze captured responses or your own staging URLs and gate on severity
+#
+# Usage: copy this file to .gitlab-ci.yml and adjust SCAN_ARGS.
+stages: [selftest, scan]
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+
+default:
+  image: python:3.12-slim
+  cache:
+    paths: [.cache/pip]
+
+selftest:
+  stage: selftest
+  script:
+    - pip install -e ".[dev]"
+    - python -m cache_analyzer.cli doctor
+    - python -m cache_analyzer.cli selftest
+    - python -m pytest -q
+
+scan:
+  stage: scan
+  script:
+    - pip install -e ".[all]"
+    # Offline: analyze captured responses that are committed to the repo.
+    - python -m cache_analyzer.cli analyze --response examples/raw_response_sensitive.txt
+        --policy policies/strict-baseline.yaml -f sarif -o output/report.sarif
+    - python -m cache_analyzer.cli analyze --response examples/raw_response_sensitive.txt
+        --policy policies/strict-baseline.yaml -f junit -o output/junit.xml
+    # Online (your own staging environment): uncomment and set SCAN_ARGS.
+    # - python -m cache_analyzer.cli batch urls.txt --scope "$CI_ENVIRONMENT_SLUG.example.com"
+    #     --rate-limit 2 --fail-on high -f sarif -o output/report.sarif
+  allow_failure: true
+  artifacts:
+    when: always
+    paths: [output/report.sarif, output/junit.xml]
+    reports:
+      junit: output/junit.xml

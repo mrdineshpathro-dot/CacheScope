@@ -51,3 +51,46 @@ SEVERITY_HTML_COLORS = {
     "LOW": "#2980b9",
     "INFORMATIONAL": "#7f8c8d",
 }
+
+SEVERITY_EMOJI = {
+    "HIGH": "🔴",
+    "MEDIUM": "🟠",
+    "LOW": "🔵",
+    "INFORMATIONAL": "⚪",
+}
+
+CONFIDENCE_EMOJI = {"HIGH": "🎯", "MEDIUM": "🤔", "LOW": "❔"}
+
+
+def score_color(score: int) -> str:
+    """Terminal color for a 0-100 risk score."""
+    if score >= 80:
+        return "red"
+    if score >= 50:
+        return "yellow"
+    if score >= 20:
+        return "cyan"
+    return "grey62"
+
+
+def score_html_color(score: int) -> str:
+    if score >= 80:
+        return "#c0392b"
+    if score >= 50:
+        return "#d68910"
+    if score >= 20:
+        return "#2980b9"
+    return "#7f8c8d"
+
+
+def score_bar(score: int, width: int = 20) -> str:
+    """Render a 0-100 score as a unicode bar."""
+    score = max(0, min(100, int(score)))
+    filled = round(score / 100 * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def percent(part: int, whole: int) -> str:
+    if not whole:
+        return "0%"
+    return f"{round(100.0 * part / whole)}%"

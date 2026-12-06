@@ -1,0 +1,27 @@
+# Declarative custom rules (no Python required). Reported as CUSTOM-### findings.
+# Matchers: path_regex, status, content_type, headers_present, headers_absent,
+# header_regex, directives_present, directives_absent, sensitive, shared_cacheable,
+# cache_hit, body_regex, max_age_gt.
+rules:
+  - id: CUSTOM-001
+    name: Tenant header must be part of the cache key
+    severity: MEDIUM
+    confidence: HIGH
+    match:
+      headers_present: ["X-Tenant"]
+      directives_present: ["public"]
+      headers_absent: ["Vary"]
+    message: "A tenant-scoped response is publicly cacheable without Vary: X-Tenant."
+    recommendation: "Add Vary: X-Tenant or make the response private."
+    suggested_header: "Vary: X-Tenant"
+
+  - id: CUSTOM-002
+    name: Long-lived cache on JSON API
+    severity: HIGH
+    confidence: MEDIUM
+    match:
+      path_regex: "/api/"
+      content_type: "json"
+      max_age_gt: 3600
+    message: "JSON API responses are cached for more than an hour."
+    recommendation: "Reduce max-age or use no-store."

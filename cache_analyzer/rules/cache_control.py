@@ -9,138 +9,150 @@ from __future__ import annotations
 
 from typing import List
 
-from cache_analyzer.context import AnalysisContext
-from cache_analyzer.models import Confidence, Finding, Severity
-from cache_analyzer.rules import severity as sev
+from cache_analyzer.models import Confidence, Severity
+from cache_analyzer.rules.base import MDN_CC, MDN_VARY, RFC9111, cc_evidence, rule
+
+_NUMERIC_DIRECTIVES = ("max-age", "s-maxage", "stale-while-revalidate", "stale-if-error")
 
 
-def run(context: AnalysisContext) -> List[Finding]:
-    findings: List[Finding] = []
-    policy = context.cache_policy
+@rule(
+    "CCA-010",
+    "Conflicting 'public' and 'private' directives",
+    "cache_control",
+    Severity.LOW,
+    description=(
+        "Both 'public' and 'private' directives are present in the same Cache-Control header. Caches "
+        "may resolve this ambiguity inconsistently -- some implementations prioritize 'private'."
+    ),
+    why="Ambiguous directives can lead to inconsistent caching behavior across different clients, proxies, and CDNs.",
+    rec="Specify only one of 'public' or 'private' to avoid ambiguity.",
+    headers=["Cache-Control"],
+    refs=[RFC9111, MDN_CC],
+    tags=["conflict"],
+    confidence=Confidence.HIGH,
+)
+def public_private_conflict(ctx):
+    if ctx.policy.is_public and ctx.policy.is_private:
+        return {"evidence": cc_evidence(ctx)}
+    return None
 
-    if policy.raw_cache_control is None:
-        return findings  # handled contextually by sensitive_content.py
 
-    evidence = [f"Cache-Control: {policy.raw_cache_control}"]
-
-    # --- Conflicting directives ------------------------------------------
-    if policy.is_public and policy.is_private:
-        findings.append(
-            Finding(
-                rule_id="CCA-010",
-                severity=Severity.LOW,
-                confidence=Confidence.HIGH,
-                title="Conflicting 'public' and 'private' directives",
-                description=(
-                    "Both 'public' and 'private' directives are present in the same "
-                    "Cache-Control header. Caches may resolve this ambiguity "
-                    "inconsistently -- some implementations prioritize 'private'."
-                ),
-                evidence=evidence,
-                affected_headers=["Cache-Control"],
-                why_it_matters=(
-                    "Ambiguous directives can lead to inconsistent caching behavior "
-                    "across different clients, proxies, and CDNs."
-                ),
-                recommendation="Specify only one of 'public' or 'private' to avoid ambiguity.",
-                category="cache_control",
-            )
-        )
-
+@rule(
+    "CCA-011",
+    "'no-store' combined with max-age/s-maxage",
+    "cache_control",
+    Severity.LOW,
+    description=(
+        "'no-store' instructs caches not to store the response at all, making any accompanying "
+        "max-age/s-maxage value redundant. This usually indicates leftover or copy-pasted configuration."
+    ),
+    why="Redundant directives can mask the intended policy and confuse future maintainers.",
+    rec="Remove max-age/s-maxage when 'no-store' is intended, or remove 'no-store' if caching is intended.",
+    headers=["Cache-Control"],
+    refs=[RFC9111, MDN_CC],
+    tags=["conflict"],
+    confidence=Confidence.MEDIUM,
+)
+def no_store_with_lifetime(ctx):
+    policy = ctx.policy
     if policy.is_no_store and (policy.max_age_seconds() is not None or policy.s_maxage_seconds() is not None):
-        findings.append(
-            Finding(
-                rule_id="CCA-011",
-                severity=Severity.LOW,
-                confidence=Confidence.MEDIUM,
-                title="'no-store' combined with max-age/s-maxage",
-                description=(
-                    "'no-store' instructs caches not to store the response at all, "
-                    "making any accompanying max-age/s-maxage value redundant. This "
-                    "usually indicates leftover or copy-pasted configuration rather "
-                    "than a functional problem."
-                ),
-                evidence=evidence,
-                affected_headers=["Cache-Control"],
-                why_it_matters="Redundant/conflicting directives can indicate misconfiguration.",
-                recommendation="Remove max-age/s-maxage when no-store is intended, for clarity.",
-                category="cache_control",
-            )
-        )
+        return {"evidence": cc_evidence(ctx)}
+    return None
 
-    # --- Malformed numeric directives -------------------------------------
-    for directive in ("max-age", "s-maxage", "stale-while-revalidate", "stale-if-error"):
-        if policy.has_directive(directive):
-            value = policy.directive_value(directive)
-            if value is not None:
-                try:
-                    parsed = int(value)
-                    if parsed < 0:
-                        findings.append(_malformed_numeric_finding(directive, value, evidence, "negative value"))
-                except ValueError:
-                    findings.append(_malformed_numeric_finding(directive, value, evidence, "non-numeric value"))
 
-    # --- Vary: * (effectively uncacheable, but worth flagging) -----------
-    if policy.vary and policy.vary.strip() == "*":
-        findings.append(
-            Finding(
-                rule_id="CCA-012",
-                severity=Severity.INFO,
-                confidence=Confidence.MEDIUM,
-                title="'Vary: *' disables effective caching",
-                description=(
-                    "A 'Vary: *' header indicates the response varies on criteria "
-                    "that cannot be captured in a cache key, effectively making the "
-                    "response uncacheable by conformant shared caches."
-                ),
-                evidence=[f"Vary: {policy.vary}"],
-                affected_headers=["Vary"],
-                why_it_matters="Confirms shared caches should not store/reuse this response.",
-                recommendation="No action required if this is intentional.",
-                category="cache_control",
-            )
-        )
+@rule(
+    "CCA-012",
+    "'Vary: *' disables effective caching",
+    "cache_control",
+    Severity.INFO,
+    description=(
+        "A 'Vary: *' header indicates the response varies on criteria that cannot be captured in a "
+        "cache key, effectively making the response uncacheable by conformant shared caches."
+    ),
+    why="Confirms shared caches should not store/reuse this response.",
+    rec="No action required if this is intentional.",
+    headers=["Vary"],
+    refs=[RFC9111, MDN_VARY],
+    tags=["awareness"],
+)
+def vary_star(ctx):
+    vary = ctx.policy.vary
+    if vary and vary.strip() == "*":
+        return {"evidence": [f"Vary: {vary}"]}
+    return None
 
-    # --- immutable with very short max-age (unusual) ---------------------
+
+@rule(
+    "CCA-013",
+    "'immutable' used with a short max-age",
+    "cache_control",
+    Severity.INFO,
+    description=(
+        "'immutable' instructs browsers to skip revalidation entirely for the lifetime of the cache "
+        "entry, but max-age is short. This combination is unusual: 'immutable' is typically paired "
+        "with long-lived, versioned/fingerprinted assets."
+    ),
+    why="May indicate a copy-pasted policy that doesn't match the resource's update frequency.",
+    rec="Confirm this resource genuinely never changes within its cache lifetime.",
+    headers=["Cache-Control"],
+    refs=[MDN_CC],
+    tags=["awareness"],
+    confidence=Confidence.LOW,
+)
+def immutable_short_max_age(ctx):
+    policy = ctx.policy
     max_age = policy.max_age_seconds()
     if policy.is_immutable and max_age is not None and max_age < 86400:
-        findings.append(
-            Finding(
-                rule_id="CCA-013",
-                severity=Severity.INFO,
-                confidence=Confidence.LOW,
-                title="'immutable' used with a short max-age",
-                description=(
-                    f"'immutable' instructs browsers to skip revalidation entirely "
-                    f"for the lifetime of the cache entry, but max-age is only "
-                    f"{max_age} seconds. This combination is unusual: 'immutable' is "
-                    "typically paired with long-lived, versioned/fingerprinted assets."
-                ),
-                evidence=evidence,
-                affected_headers=["Cache-Control"],
-                why_it_matters="May indicate a copy-pasted policy that doesn't match the resource's update frequency.",
-                recommendation="Confirm this resource genuinely never changes within its cache lifetime.",
-                category="cache_control",
+        return {
+            "evidence": cc_evidence(ctx),
+            "description": (
+                f"'immutable' instructs browsers to skip revalidation entirely for the lifetime of the "
+                f"cache entry, but max-age is only {max_age} seconds. This combination is unusual: "
+                "'immutable' is typically paired with long-lived, versioned/fingerprinted assets."
+            ),
+        }
+    return None
+
+
+@rule(
+    "CCA-014",
+    "Malformed numeric directive value",
+    "cache_control",
+    Severity.LOW,
+    description="A numeric Cache-Control directive has a non-numeric or negative value.",
+    why="Malformed directives can silently fail, leading to unintended caching behavior.",
+    rec="Ensure the directive is a non-negative integer representing seconds.",
+    headers=["Cache-Control"],
+    refs=[RFC9111, MDN_CC],
+    tags=["malformed"],
+)
+def malformed_numeric(ctx):
+    policy = ctx.policy
+    if policy.raw_cache_control is None:
+        return None
+    out: List[dict] = []
+    for directive in _NUMERIC_DIRECTIVES:
+        if not policy.has_directive(directive):
+            continue
+        value = policy.directive_value(directive)
+        if value is None:
+            continue
+        try:
+            parsed = int(value)
+            reason = "negative value" if parsed < 0 else None
+        except ValueError:
+            reason = "non-numeric value"
+        if reason:
+            out.append(
+                {
+                    "evidence": cc_evidence(ctx),
+                    "title": f"Malformed '{directive}' directive value",
+                    "description": (
+                        f"The '{directive}' directive has a {reason} ('{value}'). Clients and caches may "
+                        "ignore this directive entirely or fall back to default caching heuristics, "
+                        "which can produce unexpected behavior."
+                    ),
+                    "recommendation": f"Ensure '{directive}' is a non-negative integer representing seconds.",
+                }
             )
-        )
-
-    return findings
-
-
-def _malformed_numeric_finding(directive: str, value: str, evidence: List[str], reason: str) -> Finding:
-    return Finding(
-        rule_id="CCA-014",
-        severity=Severity.LOW,
-        confidence=Confidence.MEDIUM,
-        title=f"Malformed '{directive}' directive value",
-        description=(
-            f"The '{directive}' directive has a {reason} ('{value}'). Clients and "
-            "caches may ignore this directive entirely or fall back to default "
-            "caching heuristics, which can produce unexpected behavior."
-        ),
-        evidence=evidence,
-        affected_headers=["Cache-Control"],
-        why_it_matters="Malformed directives can silently fail, leading to unintended caching behavior.",
-        recommendation=f"Ensure '{directive}' is a non-negative integer representing seconds.",
-        category="cache_control",
-    )
+    return out or None

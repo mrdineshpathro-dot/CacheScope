@@ -1,0 +1,26 @@
+# HIPAA-oriented caching policy (mapping only, not legal advice).
+# Focus: protected health information (PHI) must not be exposed through caches.
+name: hipaa
+description: PHI endpoints must never be stored by shared caches.
+rules:
+  - id: POL-HIPAA-001
+    name: PHI endpoints must never be stored
+    paths: ["/patient/**", "/patients/**", "/chart/**", "/records/**", "/medical/**", "/health/**", "/portal/**", "/api/patient/**", "/api/records/**"]
+    require: ["no-store"]
+    forbid: ["public"]
+    severity: HIGH
+    message: Protected health information must not be written to any cache.
+
+  - id: POL-HIPAA-002
+    name: Clinician and staff portals are private
+    paths: ["/clinician/**", "/provider/**", "/staff/**", "/admin/**"]
+    require_any: ["no-store", "private"]
+    forbid: ["public"]
+    severity: HIGH
+
+  - id: POL-HIPAA-003
+    name: No long-lived shared caching of authenticated content
+    paths: ["/**"]
+    forbid: ["public"]
+    max_s_maxage: 0
+    severity: MEDIUM

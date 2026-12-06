@@ -1,79 +1,85 @@
 """
 Rule module: authentication-aware caching heuristics.
 
-Per RFC 7234 section 3.2, shared caches must not store a response to a
-request containing an Authorization header unless the response
-explicitly allows it via 'public', 'must-revalidate', or 's-maxage'.
-This module checks for that specific, well-defined condition, and
-otherwise treats authentication/URL indicators as heuristics only.
+Per RFC 9111 §3.5 (formerly RFC 7234 §3.2), a shared cache must not use a
+stored response to a request with an Authorization header field to satisfy
+a later request unless the response contains a response directive that
+explicitly allows it: `must-revalidate`, `public`, or `s-maxage`.
 """
 from __future__ import annotations
 
-from typing import List
-
-from cache_analyzer.context import AnalysisContext
-from cache_analyzer.models import Confidence, Finding, Severity
+from cache_analyzer.models import Confidence, Severity
 from cache_analyzer.rules import severity as sev
+from cache_analyzer.rules.base import CWE524, OWASP_WSTG_CACHE, RFC9111_AUTH, cc_evidence, rule
 
 _AUTH_ALLOWED_OVERRIDES = {"public", "must-revalidate", "s-maxage"}
 
 
-def run(context: AnalysisContext) -> List[Finding]:
-    findings: List[Finding] = []
-    response = context.response
-    policy = context.cache_policy
+def _auth_evidence(ctx):
+    if ctx.request is not None and ctx.request.has_authorization:
+        return ["Request header 'Authorization' was present"]
+    return ["Authorization header present in the captured header block"]
 
-    if not response.has_authorization_header():
-        return findings
 
-    directives_present = set(policy.directives.keys())
-    has_override = bool(directives_present & _AUTH_ALLOWED_OVERRIDES)
+@rule(
+    "CCA-040",
+    "Authenticated request response explicitly permits shared caching",
+    "authentication",
+    Severity.HIGH,
+    description=(
+        "The request included an Authorization header, and the response's Cache-Control explicitly "
+        "includes one of 'public', 'must-revalidate', or 's-maxage', which per RFC 9111 §3.5 permits "
+        "shared caches to store an otherwise authorization-gated response."
+    ),
+    why=(
+        "Explicitly allowing shared-cache storage of authenticated responses can expose one "
+        "authenticated user's data to another client if the cache key does not fully capture identity."
+    ),
+    rec=sev.REMEDIATION_AUTHORIZATION_CACHING,
+    headers=["Cache-Control", "Authorization"],
+    cwe=[CWE524],
+    refs=[RFC9111_AUTH, OWASP_WSTG_CACHE],
+    tags=["auth", "shared-cache"],
+    suggested="Cache-Control: private, no-store",
+    confidence=Confidence.HIGH,
+)
+def auth_shared_override(ctx):
+    if not ctx.has_auth:
+        return None
+    overrides = sorted(set(ctx.policy.directives.keys()) & _AUTH_ALLOWED_OVERRIDES)
+    if not overrides:
+        return None
+    return {
+        "evidence": cc_evidence(ctx) + _auth_evidence(ctx),
+        "description": (
+            "The request included an Authorization header, and the response's Cache-Control "
+            "explicitly includes one of 'public', 'must-revalidate', or 's-maxage' ("
+            + ", ".join(overrides)
+            + "), which per RFC 9111 §3.5 permits shared caches to store an otherwise "
+            "authorization-gated response."
+        ),
+    }
 
-    if has_override:
-        overrides = sorted(directives_present & _AUTH_ALLOWED_OVERRIDES)
-        findings.append(
-            Finding(
-                rule_id="CCA-040",
-                severity=Severity.HIGH,
-                confidence=Confidence.HIGH,
-                title="Authenticated request response explicitly permits shared caching",
-                description=(
-                    "The request included an Authorization header, and the response's "
-                    "Cache-Control explicitly includes one of 'public', "
-                    "'must-revalidate', or 's-maxage' (" + ", ".join(overrides) + "), "
-                    "which per RFC 7234 permits shared caches to store an otherwise "
-                    "authorization-gated response."
-                ),
-                evidence=[f"Cache-Control: {policy.raw_cache_control}", "Authorization header present on request"],
-                affected_headers=["Cache-Control", "Authorization"],
-                why_it_matters=(
-                    "Explicitly allowing shared-cache storage of authenticated "
-                    "responses can expose one authenticated user's data to another "
-                    "client if the cache key does not fully capture identity."
-                ),
-                recommendation=sev.REMEDIATION_AUTHORIZATION_CACHING,
-                category="authentication",
-            )
-        )
-    else:
-        findings.append(
-            Finding(
-                rule_id="CCA-041",
-                severity=Severity.INFO,
-                confidence=Confidence.MEDIUM,
-                title="Authenticated request without explicit shared-cache override",
-                description=(
-                    "The request included an Authorization header. No 'public', "
-                    "'must-revalidate', or 's-maxage' directive was found, so per "
-                    "RFC 7234 shared caches should not store this response by "
-                    "default. This is the expected/safe behavior."
-                ),
-                evidence=[f"Cache-Control: {policy.raw_cache_control or '(missing)'}"],
-                affected_headers=["Cache-Control", "Authorization"],
-                why_it_matters="Confirms the response follows the default, safer caching behavior for authenticated requests.",
-                recommendation="No action required; monitor for future configuration changes.",
-                category="authentication",
-            )
-        )
 
-    return findings
+@rule(
+    "CCA-041",
+    "Authenticated request without explicit shared-cache override",
+    "authentication",
+    Severity.INFO,
+    description=(
+        "The request included an Authorization header. No 'public', 'must-revalidate', or 's-maxage' "
+        "directive was found, so per RFC 9111 §3.5 shared caches should not use a stored response to "
+        "satisfy a later request. This is the expected/safe behavior."
+    ),
+    why="Confirms the response follows the default, safer caching behavior for authenticated requests.",
+    rec="No action required; monitor for future configuration changes.",
+    headers=["Cache-Control", "Authorization"],
+    refs=[RFC9111_AUTH],
+    tags=["auth", "good-practice"],
+)
+def auth_no_override(ctx):
+    if not ctx.has_auth:
+        return None
+    if set(ctx.policy.directives.keys()) & _AUTH_ALLOWED_OVERRIDES:
+        return None
+    return {"evidence": cc_evidence(ctx) + _auth_evidence(ctx)}

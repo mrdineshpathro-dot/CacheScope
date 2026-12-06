@@ -8,84 +8,93 @@ context) is out of scope for this tool.
 """
 from __future__ import annotations
 
-from typing import List
+from cache_analyzer.models import Confidence, Severity
+from cache_analyzer.rules.base import CWE524, CWE525, OWASP_WSTG_CACHE, RFC9111, cc_evidence, rule
 
-from cache_analyzer.context import AnalysisContext
-from cache_analyzer.models import Confidence, Finding, Severity
-
-_COOKIE_CACHE_SAFE_VARY_TOKENS = ("cookie",)
+_CACHE_SAFE_VARY_TOKENS = ("cookie",)
 
 
-def run(context: AnalysisContext) -> List[Finding]:
-    findings: List[Finding] = []
-    response = context.response
-    policy = context.cache_policy
-
+@rule(
+    "CCA-030",
+    "Session-related cookie present on a shared-cacheable response without cache-key discrimination",
+    "cookies",
+    Severity.MEDIUM,
+    description=(
+        "Session/auth-like cookie(s) were set on a response whose Cache-Control policy appears to "
+        "permit shared cache storage, without a 'Vary: Cookie' (or equivalent) header to discriminate "
+        "the cache key by identity. Shared caches typically ignore cookies when building a cache key "
+        "unless instructed otherwise, which can risk serving one user's response (and their "
+        "cookie-driven personalization) to another."
+    ),
+    why=(
+        "If a shared cache stores this response and later replays it to a different client, that "
+        "client could receive another user's session-influenced content."
+    ),
+    rec=(
+        "If this response is genuinely user-specific, prefer 'Cache-Control: private' (or 'no-store') "
+        "over shared caching. If shared caching is required, ensure the cache key accounts for "
+        "identity-relevant request attributes."
+    ),
+    headers=["Set-Cookie", "Cache-Control", "Vary"],
+    cwe=[CWE524],
+    refs=[RFC9111, OWASP_WSTG_CACHE],
+    tags=["cookies", "shared-cache"],
+    suggested="Cache-Control: private, no-store",
+)
+def session_cookie_shared(ctx):
+    response = ctx.response
+    policy = ctx.policy
     session_cookies = [c for c in response.cookies if c.looks_session_related()]
     if not session_cookies:
-        return findings
-
-    cookie_names = ", ".join(c.name for c in session_cookies)
-    vary_lower = (policy.vary or "").lower()
-    varies_by_cookie = any(token in vary_lower for token in _COOKIE_CACHE_SAFE_VARY_TOKENS)
-
+        return None
+    varies_by_cookie = any(token in (policy.vary or "").lower() for token in _CACHE_SAFE_VARY_TOKENS)
     if policy.shared_cache_permitted and not varies_by_cookie:
-        findings.append(
-            Finding(
-                rule_id="CCA-030",
-                severity=Severity.MEDIUM,
-                confidence=Confidence.MEDIUM,
-                title="Session-related cookie present on a shared-cacheable response without cache-key discrimination",
-                description=(
-                    f"Session/auth-like cookie(s) ({cookie_names}) were set on a "
-                    "response whose Cache-Control policy appears to permit shared "
-                    "cache storage, without a 'Vary: Cookie' (or equivalent) header "
-                    "to discriminate the cache key by identity. Shared caches "
-                    "typically ignore cookies when building a cache key unless "
-                    "instructed otherwise, which can risk serving one user's "
-                    "response (and their cookie-driven personalization) to another."
-                ),
-                evidence=[f"Set-Cookie present for: {cookie_names}"]
-                + ([f"Cache-Control: {policy.raw_cache_control}"] if policy.raw_cache_control else ["Cache-Control: (missing)"])
-                + ([f"Vary: {policy.vary}"] if policy.vary else ["Vary: (missing)"]),
-                affected_headers=["Set-Cookie", "Cache-Control", "Vary"],
-                why_it_matters=(
-                    "If a shared cache stores this response and later replays it to "
-                    "a different client, that client could receive another user's "
-                    "session-influenced content."
-                ),
-                recommendation=(
-                    "If this response is genuinely user-specific, prefer "
-                    "'Cache-Control: private' (or 'no-store') over shared caching. "
-                    "If shared caching is required, ensure the cache key accounts "
-                    "for identity-relevant request attributes."
-                ),
-                category="cookies",
-            )
-        )
+        names = ", ".join(c.name for c in session_cookies)
+        evidence = [f"Set-Cookie present for: {names}"] + cc_evidence(ctx)
+        evidence.append(f"Vary: {policy.vary}" if policy.vary else "Vary: (missing)")
+        return {
+            "confidence": Confidence.MEDIUM,
+            "evidence": evidence,
+            "description": (
+                f"Session/auth-like cookie(s) ({names}) were set on a response whose Cache-Control "
+                "policy appears to permit shared cache storage, without a 'Vary: Cookie' (or "
+                "equivalent) header to discriminate the cache key by identity. Shared caches typically "
+                "ignore cookies when building a cache key unless instructed otherwise, which can risk "
+                "serving one user's response (and their cookie-driven personalization) to another."
+            ),
+        }
+    return None
 
+
+@rule(
+    "CCA-031",
+    "Session-related cookie(s) missing Secure/HttpOnly while response may be cached",
+    "cookies",
+    Severity.LOW,
+    description=(
+        "Session-like cookie(s) are missing the Secure and/or HttpOnly attribute. While primarily a "
+        "general cookie-security concern, this is noted here because it compounds the impact of any "
+        "cache-related exposure of this response."
+    ),
+    why="Increases the impact of cache-related or transport-related cookie exposure.",
+    rec="Set 'Secure' and 'HttpOnly' on session/authentication cookies.",
+    headers=["Set-Cookie"],
+    cwe=[CWE525],
+    refs=[OWASP_WSTG_CACHE],
+    tags=["cookies", "browser-cache"],
+    confidence=Confidence.LOW,
+)
+def session_cookie_flags(ctx):
+    session_cookies = [c for c in ctx.response.cookies if c.looks_session_related()]
     unprotected = [c for c in session_cookies if not c.secure or not c.http_only]
-    if unprotected:
-        names = ", ".join(c.name for c in unprotected)
-        findings.append(
-            Finding(
-                rule_id="CCA-031",
-                severity=Severity.LOW,
-                confidence=Confidence.LOW,
-                title="Session-related cookie(s) missing Secure/HttpOnly while response may be cached",
-                description=(
-                    f"Cookie(s) {names} appear session-related and are missing the "
-                    "Secure and/or HttpOnly attribute. While primarily a general "
-                    "cookie-security concern, this is noted here because it "
-                    "compounds the impact of any cache-related exposure of this "
-                    "response."
-                ),
-                evidence=[c.raw for c in unprotected],
-                affected_headers=["Set-Cookie"],
-                why_it_matters="Increases the impact of cache-related or transport-related cookie exposure.",
-                recommendation="Set 'Secure' and 'HttpOnly' on session/authentication cookies.",
-                category="cookies",
-            )
-        )
-
-    return findings
+    if not unprotected:
+        return None
+    names = ", ".join(c.name for c in unprotected)
+    return {
+        "evidence": [c.raw for c in unprotected],
+        "description": (
+            f"Cookie(s) {names} appear session-related and are missing the Secure and/or HttpOnly "
+            "attribute. While primarily a general cookie-security concern, this is noted here because "
+            "it compounds the impact of any cache-related exposure of this response."
+        ),
+    }

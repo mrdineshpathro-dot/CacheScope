@@ -4,8 +4,8 @@ from cache_analyzer.models import (
     CookieInfo,
     Finding,
     HttpResponse,
-    Severity,
     SensitivityLevel,
+    Severity,
 )
 from cache_analyzer.scoring import assess_sensitivity, compute_risk_level
 

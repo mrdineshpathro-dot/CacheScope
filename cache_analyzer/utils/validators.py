@@ -76,12 +76,16 @@ def sanitize_filename(name: str) -> str:
 
 
 def safe_output_path(path: str, base_dir: str = "output") -> str:
-    """Resolve an output path, preventing path traversal outside base_dir.
+    """Resolve an output path and sanitize its filename.
 
-    If `path` looks like a plain filename, it is placed inside `base_dir`.
-    If it is an absolute or relative path with directories, those
-    directories are preserved but normalized, and traversal attempts
-    ('..') are stripped.
+    * A plain filename (``report.json``) is written inside ``base_dir``.
+    * A relative path with directories (``reports/run1.json``) is honored
+      relative to the current directory, with ``..`` components stripped so
+      the path cannot climb out of the working directory.
+    * An absolute directory is used as given.
+
+    The filename itself is always sanitized (no separators, no unsafe
+    characters, no leading dot).
     """
     base_dir_abs = os.path.abspath(base_dir)
     directory, filename = os.path.split(path)
@@ -89,11 +93,13 @@ def safe_output_path(path: str, base_dir: str = "output") -> str:
 
     if not directory:
         final_dir = base_dir_abs
+    elif os.path.isabs(directory):
+        final_dir = os.path.abspath(directory)
     else:
-        # Normalize and strip leading '..' / absolute escape attempts.
+        # Normalize and strip '..' escape attempts.
         normalized = os.path.normpath(directory)
         parts = [p for p in normalized.split(os.sep) if p not in ("..", "")]
-        final_dir = os.path.abspath(os.path.join(base_dir_abs, *parts)) if parts else base_dir_abs
+        final_dir = os.path.abspath(os.path.join(os.getcwd(), *parts)) if parts else base_dir_abs
 
     os.makedirs(final_dir, exist_ok=True)
     return os.path.join(final_dir, filename)
@@ -106,3 +112,61 @@ def validate_file_path(path: str) -> str:
     if not os.path.isfile(path):
         raise ValidationError(f"File not found: {path}")
     return path
+
+
+SAFE_METHODS = {"GET", "HEAD"}
+
+
+def validate_method(method: str) -> str:
+    """Only GET and HEAD are permitted -- this tool is passive and read-only."""
+    normalized = (method or "").upper().strip()
+    if normalized not in SAFE_METHODS:
+        raise ValidationError(
+            f"Unsupported HTTP method '{method}'. Only GET and HEAD are permitted "
+            "(this tool performs passive, read-only analysis)."
+        )
+    return normalized
+
+
+def parse_header_arg(raw: str) -> tuple:
+    """Parse a ``Name: value`` CLI header argument into a (name, value) pair."""
+    if not raw or ":" not in raw:
+        raise ValidationError(f"Invalid header '{raw}'. Expected 'Name: value'.")
+    name, _, value = raw.partition(":")
+    name = name.strip()
+    value = value.strip()
+    if not name or any(ch in name for ch in " \t\r\n"):
+        raise ValidationError(f"Invalid header name in '{raw}'.")
+    return name, value
+
+
+def parse_cookie_arg(raw: str) -> tuple:
+    """Parse a ``name=value`` CLI cookie argument."""
+    if not raw or "=" not in raw:
+        raise ValidationError(f"Invalid cookie '{raw}'. Expected 'name=value'.")
+    name, _, value = raw.partition("=")
+    name = name.strip()
+    if not name:
+        raise ValidationError(f"Invalid cookie '{raw}'. Expected 'name=value'.")
+    return name, value.strip()
+
+
+def validate_proxy_url(proxy: str) -> str:
+    """Validate a proxy URL (http/https/socks5 are accepted by httpx)."""
+    if not proxy:
+        raise ValidationError("Proxy URL must be a non-empty string.")
+    parsed = urlparse(proxy.strip())
+    if parsed.scheme.lower() not in {"http", "https", "socks5", "socks5h"} or not parsed.netloc:
+        raise ValidationError(f"Invalid proxy URL '{proxy}'. Use http://, https:// or socks5://.")
+    return proxy.strip()
+
+
+def dedupe_preserve_order(items) -> list:
+    seen = set()
+    out = []
+    for item in items:
+        if item in seen:
+            continue
+        seen.add(item)
+        out.append(item)
+    return out

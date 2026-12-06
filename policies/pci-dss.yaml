@@ -1,0 +1,35 @@
+# PCI DSS-oriented caching policy (mapping only, not a certification).
+# Focus: protecting cardholder data and authentication credentials in caches.
+name: pci-dss
+description: Do-not-cache rules for payment, checkout and authentication flows.
+rules:
+  - id: POL-PCI-001
+    name: Payment and checkout responses must never be stored
+    paths: ["/checkout/**", "/payment/**", "/pay/**", "/card/**", "/wallet/**", "/billing/**"]
+    require: ["no-store"]
+    forbid: ["public"]
+    severity: HIGH
+    message: Cardholder data must never be written to any cache.
+    recommendation: "Return Cache-Control: no-store, Pragma: no-cache on payment flows."
+
+  - id: POL-PCI-002
+    name: Authentication endpoints must never be stored
+    paths: ["/login", "/signin", "/auth/**", "/oauth/**", "/token", "/token/**", "/session", "/session/**"]
+    require: ["no-store"]
+    severity: HIGH
+    message: Credentials and tokens must never be cached.
+
+  - id: POL-PCI-003
+    name: Order and invoice data is private
+    paths: ["/orders/**", "/invoices/**", "/statements/**", "/account/**"]
+    require_any: ["no-store", "private"]
+    forbid: ["public"]
+    severity: HIGH
+
+  - id: POL-PCI-004
+    name: Error pages must not be publicly cached
+    paths: ["/**"]
+    forbid: ["public"]
+    max_s_maxage: 60
+    severity: MEDIUM
+    message: Cached error pages can leak internal state and mislead users.

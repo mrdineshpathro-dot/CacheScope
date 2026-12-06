@@ -1,9 +1,17 @@
+# Core dependencies
 httpx>=0.27,<1.0
 pydantic>=2.5,<3.0
 typer>=0.12,<1.0
 rich>=13.7,<14.0
 beautifulsoup4>=4.12,<5.0
-pytest>=8.0,<9.0
+tomli>=2.0,<3.0; python_version < "3.11"   # cca.toml on Python 3.9/3.10 (3.11+ has tomllib)
 
-# Optional: only required for the web-based GUI (`python main.py gui`).
-# flask>=3.0,<4.0
+# Test dependencies
+pytest>=8.0,<9.0
+hypothesis>=6.100
+
+# Optional extras (install what you need, or `pip install -e ".[all]"`)
+# flask>=3.0,<4.0            # web GUI (`gui`) and REST API (`serve`)
+# PyYAML>=6.0,<7.0           # YAML config, policy, auth-profile and suppression files
+# cryptography>=42.0         # encrypted scan bundles (`bundle create --passphrase-env`)
+# opentelemetry-api>=1.20    # metrics/traces for server and watch modes

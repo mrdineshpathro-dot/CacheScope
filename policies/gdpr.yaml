@@ -1,0 +1,27 @@
+# GDPR-oriented caching policy (mapping only, not legal advice).
+# Focus: storage limitation for personal data.
+name: gdpr
+description: Personal-data endpoints must not be retained in caches beyond necessity.
+rules:
+  - id: POL-GDPR-001
+    name: Personal-data endpoints must not be stored
+    paths: ["/profile/**", "/account/**", "/me", "/users/**", "/api/me", "/api/users/**", "/api/profile/**"]
+    require: ["no-store"]
+    severity: HIGH
+    message: Personal data must not be retained in shared or browser caches beyond what is necessary.
+    recommendation: "Return Cache-Control: no-store on personal-data endpoints."
+
+  - id: POL-GDPR-002
+    name: Short retention for personalised content
+    paths: ["/**"]
+    require_any: ["no-store", "private", "no-cache"]
+    max_age: 300
+    severity: MEDIUM
+    message: Personalised content should be private and short-lived.
+
+  - id: POL-GDPR-003
+    name: Analytics and consent endpoints are private
+    paths: ["/consent/**", "/privacy/**", "/analytics/**", "/track/**"]
+    require_any: ["no-store", "private"]
+    forbid: ["public"]
+    severity: MEDIUM

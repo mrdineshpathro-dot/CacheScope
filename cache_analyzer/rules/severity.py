@@ -7,7 +7,7 @@ reasoning stay consistent across the engine.
 """
 from __future__ import annotations
 
-from cache_analyzer.models import Confidence, Severity
+from cache_analyzer.models import Confidence
 
 # Standard remediation snippets. The tool explicitly avoids recommending
 # `no-store` universally -- the right policy depends on the endpoint.
@@ -43,10 +43,11 @@ REMEDIATION_ADD_VARY_COOKIE = (
 )
 
 REMEDIATION_AUTHORIZATION_CACHING = (
-    "Per RFC 7234, shared caches must not store a response to a request containing "
-    "an Authorization header unless the response explicitly allows it via "
-    "'public', 'must-revalidate', or 's-maxage'. If this endpoint is authenticated, "
-    "verify that shared caching is genuinely intended before using these directives."
+    "Per RFC 9111 §3.5, a shared cache must not use a stored response to a request "
+    "containing an Authorization header to satisfy a later request unless the response "
+    "explicitly allows it via 'public', 'must-revalidate', or 's-maxage'. If this "
+    "endpoint is authenticated, verify that shared caching is genuinely intended "
+    "before using these directives."
 )
 
 REMEDIATION_GENERIC_REVIEW = (

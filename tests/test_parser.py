@@ -1,6 +1,5 @@
 """Tests for cache_analyzer.parser: Cache-Control parsing and input-mode parsing."""
 import json
-import os
 
 import pytest
 
